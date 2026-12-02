@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from data import build_annual, RAW
+from data import build_annual_table, RAW
 
 PREDICTORS = {
     "log_dp": "Dividend yield, ln(D/P)",
@@ -56,7 +56,7 @@ def load_rates(path: Path = RAW / "fred_rates.csv") -> pd.DataFrame | None:
 def prediction_table(k: int = 1, df: pd.DataFrame | None = None) -> pd.DataFrame:
     """Annual table with the k-year-ahead cumulative log excess return as target."""
     if df is None:
-        df = build_annual()
+        df = build_annual_table()
     rates = load_rates()
     if rates is not None:
         df = df.merge(rates, on="year", how="left")
@@ -150,15 +150,19 @@ def model_regressions(sol, T: int = 78, n_paths: int = 500, k: int = 1, seed: in
     Returns one row per sample: slope, R^2, and the R^2 of the TRUE conditional
     premium (the best any forecaster could do inside the model).
     """
+    # Timing in lrr.simulate: index t holds the state at the END of year t (P/D, Rf)
+    # and excess_log[t] is the return earned over the NEXT year (t -> t+1).
+    # So the k-year-ahead target for a predictor observed at t is excess_log[t : t+k],
+    # the same definition as the data (P/D at December t, returns in years t+1..t+k).
     sim = sol.simulate(T + k, n_paths, seed)
     rows = []
     for i in range(n_paths):
         ex = sim["excess_log"][i]
-        y = np.array([ex[t + 1:t + 1 + k].sum() for t in range(T)])
+        y = np.array([ex[t:t + k].sum() for t in range(T)])
         x = -np.log(sim["pd"][i][:T])
         b = np.polyfit(x, y, 1)
         r2 = np.corrcoef(x, y)[0, 1] ** 2
-        true = sim["exp_premium"][i][:T]
+        true = sim["exp_premium"][i][:T] * k        # conditional premium, scaled to horizon
         r2_true = np.corrcoef(true, y)[0, 1] ** 2 if true.std() > 0 else 0.0
         rows.append({"slope": b[0], "r2": r2, "r2_true_premium": r2_true})
     return pd.DataFrame(rows)
@@ -172,3 +176,12 @@ if __name__ == "__main__":
     with pd.option_context("display.float_format", "{:.4f}".format):
         print(res[cols])
     print(expected_premium_today(5))
+
+
+def data_in_model(data_slope: float, model: pd.DataFrame) -> dict:
+    """Where the data's slope falls in the model's distribution of 78-year samples.
+    A percentile below 2.5% or above 97.5% counts as evidence against the model."""
+    pctl = float((model["slope"] < data_slope).mean())
+    return {"data_slope": data_slope, "model_median": float(model["slope"].median()),
+            "model_p05": float(model["slope"].quantile(0.05)),
+            "model_p95": float(model["slope"].quantile(0.95)), "percentile": pctl}

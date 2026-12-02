@@ -90,10 +90,29 @@ def calibrate_to_data(rho: float, sd_g: float = 0.0147, autocorr_g: float = 0.13
     return float(sigma), float(phi)
 
 
-# ---------------------------------------------------------------------------
-# Grid + quadrature
-# ---------------------------------------------------------------------------
+def calibrate_measured(rho: float, sd_m: float, autocorr_m: float) -> tuple[float, float]:
+    """Choose (sigma, phi) so that YEAR-AVERAGE consumption growth (as BEA measures it)
+    has volatility sd_m and first-order autocorrelation autocorr_m, for a given rho.
 
+    With g_t = mu + x_{t-1} + sigma*eta_t and measured growth m_t (measurement.py),
+    Var(m)      = Vx (1 + rho)/2 + sigma^2 * 2/3
+    Cov(m, m-1) = Vx (1 + rho)^2 / 4 + sigma^2 / 6
+    Averaging alone gives autocorrelation 0.25, so targets below 0.25 leave no room
+    for a persistent component (Vx would be negative).
+    """
+    S = sd_m ** 2
+    A = np.array([[(1 + rho) / 2, 2 / 3], [(1 + rho) ** 2 / 4, 1 / 6]])
+    Vx, s2 = np.linalg.solve(A, np.array([S, autocorr_m * S]))
+    if Vx < 0 or s2 <= 0:
+        raise ValueError(f"measured autocorrelation {autocorr_m:.2f} is below what averaging "
+                         f"alone produces for rho={rho}; no room for a persistent component")
+    sigma = float(np.sqrt(s2))
+    phi = float(np.sqrt(Vx * (1 - rho ** 2)) / sigma)
+    return sigma, phi
+
+
+
+# Grid + quadrature
 def _grids(P: LRRParams, n_x: int, n_v: int):
     vbar = P.sigma ** 2
     if P.has_sv:
@@ -130,6 +149,9 @@ class LRRSolution:
     ER: np.ndarray         # conditional expected gross stock return
     ERw: np.ndarray        # conditional expected gross wealth return
     valid: bool
+    converged: bool = True     # fixed point for Z reached the tolerance
+    iterations: int = 0        # iterations used for Z
+    last_step: float = 0.0     # max |change in ln Z| at the final iteration
 
     # --- evaluate solution off-grid -------------------------------------
     def _eval(self, arr: np.ndarray, x: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -198,6 +220,8 @@ class LRRSolution:
             "mean_r": s["r_log"].mean(), "sd_r": s["r_log"].std(),
             "mean_excess": ex.mean(), "sd_excess": ex.std(),
             "premium_arith": s["exp_premium"].mean(), "sd_exp_premium": s["exp_premium"].std(),
+            "sharpe": float(np.mean(np.exp(s["r_log"]) - np.exp(s["rf_log"]))
+                            / np.std(np.exp(s["r_log"]) - np.exp(s["rf_log"]))),
             "pd_ratio": s["pd"].mean(), "sd_pd": s["pd"].std(),
             "corr_g_excess": np.corrcoef(g, ex)[0, 1],
             "valid": self.valid,
@@ -242,17 +266,20 @@ def solve(P: LRRParams, n_x: int = 41, n_v: int = 9, n_e: int = 9, n_w: int = 7,
     # --- wealth-consumption ratio Z (fixed point, log domain) ------------
     a = (1 - gam) * (P.mu + xs) + 0.5 * (1 - gam) ** 2 * vs      # ln E[G^(1-gamma) | s]
     lnZ = np.full(n, np.log(30.0))
-    valid = True
-    for _ in range(max_iter):
+    valid, converged, it, step = True, False, 0, np.inf
+    for it in range(1, max_iter + 1):
         L_next = (Tm @ np.log1p(np.exp(lnZ))).reshape(n, nq)    # ln(1 + Z(s'))
         new = np.log(P.beta) + (a + logsumexp(th * L_next + log_qw, axis=1)) / th
         if not np.all(np.isfinite(new)) or new.max() > np.log(1e6):
             valid = False
             break
-        if np.max(np.abs(new - lnZ)) < tol:
-            lnZ = new
-            break
+        step = float(np.max(np.abs(new - lnZ)))
         lnZ = new
+        if step < tol:
+            converged = True
+            break
+    if not converged:
+        valid = False
     Z = np.exp(lnZ)
     L_next = (Tm @ np.log1p(Z)).reshape(n, nq)
 
@@ -287,7 +314,58 @@ def solve(P: LRRParams, n_x: int = 41, n_v: int = 9, n_e: int = 9, n_w: int = 7,
 
     shape = (nx, nv)
     return LRRSolution(P, x_grid, v_grid, Z.reshape(shape), Vflat.reshape(shape),
-                       rf_log.reshape(shape), ER.reshape(shape), ERw.reshape(shape), valid)
+                       rf_log.reshape(shape), ER.reshape(shape), ERw.reshape(shape), valid,
+                       converged, it, step)
+
+
+def euler_errors(sol: LRRSolution, n_e: int = 15, n_w: int = 9) -> dict:
+    """Pricing errors OFF the solution grid (midpoints between grid nodes), using a
+    finer quadrature than the solver: E_s[M R_w] - 1, E_s[M R_d] - 1, E_s[M] Rf(s) - 1.
+    Small values mean interpolation and quadrature error do not matter."""
+    P = sol.params
+    th, gam = P.theta(), P.gamma
+    mu_d = P.mu if P.mu_d is None else P.mu_d
+    xg, vg = sol.x_grid, sol.v_grid
+    xm = 0.5 * (xg[1:] + xg[:-1]) if xg.size > 1 else xg
+    vm = 0.5 * (vg[1:] + vg[:-1]) if vg.size > 1 else vg
+    X, Vv = np.meshgrid(xm, vm, indexing="ij")
+    xs, vs = X.ravel(), Vv.ravel()
+    en, ew = hermegauss(n_e); ew = ew / ew.sum()
+    if P.has_sv:
+        wn, ww = hermegauss(n_w); ww = ww / ww.sum()
+    else:
+        wn, ww = np.array([0.0]), np.array([1.0])
+    E_, W_ = np.meshgrid(en, wn, indexing="ij")
+    qw = np.outer(ew, ww).ravel(); E_, W_ = E_.ravel(), W_.ravel()
+    vbar = P.sigma ** 2
+    xn = P.rho * xs[:, None] + P.phi * np.sqrt(vs)[:, None] * E_[None, :]
+    vn = np.clip(vbar + P.nu * (vs[:, None] - vbar) + P.sigma_w * W_[None, :], vg[0], vg[-1]) \
+        if P.has_sv else np.repeat(vs[:, None], qw.size, axis=1)
+    Z0, V0 = sol._eval(sol.Z, xs, vs), sol._eval(sol.V, xs, vs)
+    Z1 = sol._eval(sol.Z, xn.ravel(), vn.ravel()).reshape(xn.shape)
+    V1 = sol._eval(sol.V, xn.ravel(), vn.ravel()).reshape(xn.shape)
+    rf = sol._eval(sol.rf_log, xs, vs)
+    # wealth claim: E[M R_w] = beta^th Z0^-th E[G^(1-gam)] E_q[(1+Z1)^th]
+    lw = (th * np.log(P.beta) - th * np.log(Z0) + (1 - gam) * (P.mu + xs)
+          + 0.5 * (1 - gam) ** 2 * vs)
+    err_w = np.exp(lw) * ((1 + Z1) ** th @ qw) - 1
+    # stock: E[M R_d]
+    ld = (th * np.log(P.beta) + (1 - th) * np.log(Z0) - gam * (P.mu + xs) + mu_d + P.lam * xs
+          + 0.5 * (P.lam - gam) ** 2 * vs + 0.5 * P.phi_d ** 2 * vs)
+    err_d = np.exp(ld) * (((1 + Z1) ** (th - 1) * (1 + V1)) @ qw) / V0 - 1
+    # bond: E[M] Rf
+    lm = th * np.log(P.beta) + (1 - th) * np.log(Z0) - gam * (P.mu + xs) + 0.5 * gam ** 2 * vs
+    err_f = np.exp(lm) * ((1 + Z1) ** (th - 1) @ qw) * np.exp(rf) - 1
+    # "interior": states within 2 stationary s.d. of the centre (where the economy spends ~95%
+    # of its time); errors at the outer edge come from truncating the grid.
+    sd_x = P.phi * P.sigma / np.sqrt(max(1 - P.rho ** 2, 1e-8))
+    sd_v = P.sigma_w / np.sqrt(1 - P.nu ** 2) if P.has_sv else 0.0
+    inner = (np.abs(xs) <= 2 * sd_x + 1e-12) & (np.abs(vs - vbar) <= 2 * sd_v + 1e-12)
+    out = {}
+    for nm, e in [("wealth", err_w), ("stock", err_d), ("bond", err_f)]:
+        out[f"max_err_{nm}"] = float(np.max(np.abs(e)))
+        out[f"interior_err_{nm}"] = float(np.max(np.abs(e[inner]))) if inner.any() else np.nan
+    return out
 
 
 @lru_cache(maxsize=64)
@@ -295,13 +373,20 @@ def solve_cached(P: LRRParams) -> LRRSolution:
     return solve(P)
 
 
+SD_MEASURED = 0.0147          # volatility of year-average consumption growth, 1948-2025
+AC_TARGET = 0.47              # its autocorrelation 1948-2019 (2020-21 crash/rebound excluded;
+                              # the full-sample 0.13 is below the 0.25 floor from averaging)
+
+
 def reference_params(psi: float | None = 1.5, rho: float = 0.95, gamma: float = 10.0,
-                     lam: float = 3.0, sv: bool = True) -> LRRParams:
-    """Data-disciplined calibration: sigma and phi match our sd and autocorrelation
-    of consumption growth; volatility persistence follows Bansal-Yaron (annualized)."""
-    sigma, phi = calibrate_to_data(rho)
+                     lam: float = 3.0, sv: bool = True, autocorr: float = AC_TARGET,
+                     beta: float = 0.98) -> LRRParams:
+    """Data-disciplined calibration: sigma and phi make year-average consumption match the
+    data's volatility and autocorrelation; volatility persistence follows Bansal-Yaron
+    (annualized)."""
+    sigma, phi = calibrate_measured(rho, SD_MEASURED, autocorr)
     vbar = sigma ** 2
-    return LRRParams(gamma=gamma, psi=psi, sigma=sigma, rho=rho, phi=phi, lam=lam,
+    return LRRParams(beta=beta, gamma=gamma, psi=psi, sigma=sigma, rho=rho, phi=phi, lam=lam,
                      phi_d=4.5 if lam > 1 else 0.0,
                      nu=0.85 if sv else 0.0, sigma_w=0.5 * vbar if sv else 0.0)
 

@@ -21,17 +21,15 @@ import pandas as pd
 
 import iid_models as iid
 import lrr
-from data import build_annual, target_moments, gamma_needed_from_data
+from data import build_annual_table, target_moments, gamma_needed_from_data
 from predict import run_regressions, model_regressions, expected_premium_today
 
-DATA = target_moments(build_annual(), timing="next")
+DATA = target_moments(build_annual_table(), timing="next")
 BASE = iid.Params()                      # beta 0.98, data mu and sigma
 
 
-# ---------------------------------------------------------------------------
-# E1-E3: the CRRA trade-off
-# ---------------------------------------------------------------------------
 
+# E1-E3: the CRRA trade-off
 def e1_tradeoff(gammas=np.arange(1, 151, 1.0), P: iid.Params = BASE,
                 data: pd.Series = DATA) -> pd.DataFrame:
     """For each gamma: risk-free rate and two versions of the equity premium,
@@ -70,46 +68,63 @@ def e3_hj_bound(gammas=np.arange(1, 151, 1.0), P: iid.Params = BASE,
 
 
 def puzzle_summary(P: iid.Params = BASE, data: pd.Series = DATA) -> dict:
-    """Headline numbers of the equity premium and risk-free rate puzzles."""
+    """Headline numbers of the equity premium and risk-free rate puzzles (CRRA).
+
+    Raising gamma pushes ln Rf = -ln beta + gamma*mu - gamma^2 sigma^2 / 2 UP (smoothing)
+    until gamma = mu / sigma^2, then DOWN (precautionary saving). The rate only returns to
+    the data at extreme gamma, and where it does depends sharply on sigma.
+    """
+    from scipy.optimize import brentq
     g_star = gamma_needed_from_data(data)
     at = iid.solve(replace(P, gamma=g_star))
-    return {
+    out = {
         "gamma_needed_stock": g_star,
         "rf_at_gamma_needed": at["rf_log"],
         "beta_needed_at_gamma_needed": iid.beta_for_rf(data["mean_rf"], replace(P, gamma=g_star)),
-        "gamma_needed_claim": iid.gamma_for_premium(data["mean_excess"], P, "mean_excess",
-                                                    hi=2000),
+        "gamma_needed_claim": iid.gamma_for_premium(data["mean_excess"], P, "mean_excess", hi=2000),
         "gamma_min_hj": e3_hj_bound(P=P, data=data)["gamma_min"],
         "data_premium": data["mean_excess"], "data_rf": data["mean_rf"],
     }
+    for tag, sig in [("true", P.sigma), ("measured", float(data["sd_g"]))]:
+        rf = lambda g: -np.log(P.beta) + g * P.mu - 0.5 * g * g * sig * sig
+        g_pk = P.mu / sig ** 2
+        g_back = brentq(lambda g: rf(g) - data["mean_rf"], g_pk, 5000)
+        out[f"gamma_rf_peak_{tag}"] = g_pk
+        out[f"rf_peak_{tag}"] = rf(g_pk)
+        out[f"gamma_rf_back_to_data_{tag}"] = g_back
+        out[f"premium_stock_there_{tag}"] = g_back * data["cov_g_excess"]
+    out["data_premium_lnER"] = data_premium_lnER(data)
+    return out
 
 
-# ---------------------------------------------------------------------------
+
 # E4: covariance and prices (handout question 1)
-# ---------------------------------------------------------------------------
-
 def e4_covariance(exposures=np.linspace(-2, 6, 33), gamma: float = 10.0,
                   P: iid.Params = BASE) -> pd.DataFrame:
-    """Assets paying X = G^b next year. b sets the covariance with consumption.
+    """Assets with the SAME expected payoff but different exposure to consumption.
 
-    Price P = E[M X]; expected return E[X]/P; log premium = gamma * b * sigma^2,
-    i.e. gamma times cov(g, ln X). Higher covariance -> lower price -> higher return.
+    Payoff X_b = G^b / E[G^b], so E[X_b] = 1 for every asset and only the
+    covariance with consumption growth differs: cov(g, ln X_b) = b * sigma^2.
+    Holding the expected payoff fixed isolates the risk effect:
+        price           P_b = E[M X_b] = beta * E[G^(b-gamma)] / E[G^b]
+        expected return E[R_b] = E[X_b] / P_b = 1 / P_b
+        log premium     ln E[R_b] - ln R_f = gamma * b * sigma^2
+    Higher covariance -> lower price -> higher expected return.
     """
     Q = replace(P, gamma=gamma)
-    EM = iid.mgf(-gamma, Q) * Q.beta
+    EM = Q.beta * float(iid.mgf(-gamma, Q))
     rows = []
     for b in exposures:
-        price = Q.beta * float(iid.mgf(b - gamma, Q))
-        er = float(iid.mgf(b, Q)) / price
-        rows.append({"exposure": b, "cov_g": b * Q.sigma ** 2, "price": price,
-                     "expected_return": er - 1, "premium_log": np.log(er) + np.log(EM)})
+        price = Q.beta * float(iid.mgf(b - gamma, Q)) / float(iid.mgf(b, Q))
+        rows.append({"exposure": b, "cov_g": b * Q.sigma ** 2, "expected_payoff": 1.0,
+                     "price": price, "expected_return": 1 / price - 1,
+                     "premium_log": -np.log(price) + np.log(EM),
+                     "corr_g": np.sign(b) if b != 0 else 0.0})
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
-# E5-E6: Epstein-Zin and disasters
-# ---------------------------------------------------------------------------
 
+# E5-E6: Epstein-Zin and disasters
 def e5_ez_psi(psis=np.linspace(0.1, 2.5, 49), gamma: float = 10.0,
               P: iid.Params = BASE) -> pd.DataFrame:
     Q = replace(P, gamma=gamma)
@@ -142,23 +157,22 @@ def e6_matches(grid: pd.DataFrame, data: pd.Series = DATA, tol_prem: float = 0.0
     return grid[ok]
 
 
-# ---------------------------------------------------------------------------
-# E7: persistence (long-run risk)
-# ---------------------------------------------------------------------------
 
+# E7: persistence (long-run risk)
 def e7_persistence(rhos=(0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 0.975, 0.99), gamma: float = 10.0,
-                   psi: float = 1.5, lam: float = 3.0, autocorr: float = DATA["autocorr_g"],
+                   psi: float = 1.5, lam: float = 3.0, autocorr: float = lrr.AC_TARGET,
                    T: int = 300, n_paths: int = 300) -> pd.DataFrame:
     """Premium and valuation volatility as the persistent component becomes more
-    persistent, holding the data's consumption volatility and autocorrelation fixed."""
+    persistent, holding the volatility and autocorrelation of YEAR-AVERAGE consumption
+    growth at the data's values (mechanism experiment: gamma, psi, beta fixed)."""
     rows = []
     for rho in rhos:
         for pref, ps in [("CRRA", None), ("Epstein-Zin", psi)]:
             if rho == 0:
-                P = lrr.LRRParams(gamma=gamma, psi=ps, rho=0.0, phi=0.0, sigma=DATA["sd_g"],
+                P = lrr.LRRParams(gamma=gamma, psi=ps, rho=0.0, phi=0.0, sigma=BASE.sigma,
                                   lam=lam, phi_d=4.5)
             else:
-                sigma, phi = lrr.calibrate_to_data(rho, DATA["sd_g"], autocorr)
+                sigma, phi = lrr.calibrate_measured(rho, lrr.SD_MEASURED, autocorr)
                 P = lrr.LRRParams(gamma=gamma, psi=ps, rho=rho, phi=phi, sigma=sigma,
                                   lam=lam, phi_d=4.5)
             sol = lrr.solve(P)
@@ -172,10 +186,8 @@ def e7_persistence(rhos=(0.0, 0.5, 0.7, 0.8, 0.9, 0.95, 0.975, 0.99), gamma: flo
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------------------------
-# E8: expected returns today
-# ---------------------------------------------------------------------------
 
+# E8: expected returns today
 def e8_predictability() -> dict:
     sol = lrr.solve(lrr.SPECS["M5"])
     return {
@@ -186,10 +198,8 @@ def e8_predictability() -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Section 5: every model vs the data
-# ---------------------------------------------------------------------------
 
+# Section 5: every model vs the data
 REFERENCE = {
     "M0": iid.Params(gamma=10.0, lam=3.0),
     "M1": iid.Params(gamma=10.0, psi=1.5, lam=3.0),
@@ -236,4 +246,153 @@ def reference_settings() -> pd.DataFrame:
         d["b"] = getattr(P, "b", 0.0)
         d["rho"] = getattr(P, "rho", 0.0)
         rows.append(d)
+    return pd.DataFrame(rows)
+
+
+
+# Numerical accuracy (task #7)
+def accuracy_table() -> pd.DataFrame:
+    """Solver diagnostics for the long-run-risk models: convergence, off-grid Euler
+    errors, and how much results move when the grid and quadrature are refined.
+    Values are at the stationary centre of the state space (x = 0, v = sbar^2)."""
+    rows = []
+    for name in ["M4", "M5"]:
+        P = lrr.SPECS[name]
+        for n_x, n_v, n_e, n_w in [(21, 5, 5, 5), (41, 9, 9, 7), (81, 15, 15, 9)]:
+            sol = lrr.solve(P, n_x=n_x, n_v=n_v, n_e=n_e, n_w=n_w)
+            x0, v0 = 0.0, P.sigma ** 2
+            err = lrr.euler_errors(sol)
+            rows.append({
+                "model": name, "grid (x, v)": f"{n_x} x {n_v}", "quadrature (e, w)": f"{n_e} x {n_w}",
+                "converged": sol.converged, "iterations": sol.iterations,
+                "final step": sol.last_step,
+                "Rf at centre": float(sol.rf(x0, v0)),
+                "premium at centre": float(sol.expected_premium(x0, v0)),
+                "P/D at centre": float(sol.pd(x0, v0)),
+                **err,
+            })
+    return pd.DataFrame(rows)
+
+
+def closed_form_check(n: int = 1_000_000) -> pd.DataFrame:
+    """Closed-form i.i.d. results vs brute-force Monte Carlo (largest absolute gap)."""
+    import sys
+    sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent / "tests"))
+    from test_iid import CASES, simulate  # noqa: E402
+    rows = []
+    for name, P in CASES.items():
+        c, m = iid.solve(P), simulate(P)
+        rows.append({"case": name,
+                     "Rf gap": abs(c["rf_log"] - m["rf_log"]),
+                     "premium gap": abs(c["mean_excess"] - m["mean_excess"]),
+                     "P/D relative gap": abs(c["pd_ratio"] / m["pd_ratio"] - 1)})
+    return pd.DataFrame(rows)
+
+
+
+# Disasters in finite samples and the size distribution (task #5)
+def beta_sizes(mean: float, sd: float, n: int = 60) -> tuple[np.ndarray, np.ndarray]:
+    """Disaster sizes with a given mean and spread: a Beta distribution discretised at
+    n equally likely quantiles (sd = 0 gives a single size)."""
+    if sd <= 0:
+        return np.array([mean]), np.array([1.0])
+    from scipy.stats import beta as beta_dist
+    k = mean * (1 - mean) / sd ** 2 - 1
+    a, b = mean * k, (1 - mean) * k
+    q = (np.arange(n) + 0.5) / n
+    return beta_dist.ppf(q, a, b), np.full(n, 1 / n)
+
+
+def e6_size_dispersion(sds=(0.0, 0.05, 0.10, 0.15, 0.20), mean_b: float = 0.22,
+                       p: float = 0.035, gamma: float = 4.0, psi: float | None = None,
+                       lam: float = 3.0, P: iid.Params = BASE) -> pd.DataFrame:
+    """Same average disaster (22%), increasingly spread-out sizes.
+
+    Prices depend on E[(1-b)^(-gamma)], a convex function of b, so for a fixed mean
+    a wider spread raises the premium and lowers the risk-free rate (Jensen's
+    inequality). The mean size alone does not pin down disaster pricing.
+    """
+    rows = []
+    for sd in sds:
+        b, w = beta_sizes(mean_b, sd)
+        Q = replace(P, gamma=gamma, psi=psi, lam=lam, p=p, b=tuple(b), b_weights=tuple(w))
+        s = iid.solve(Q)
+        rows.append({"size_sd": sd, "mean_size": float(np.sum(w * b)),
+                     "largest_size": float(b.max()),
+                     "E[(1-b)^-gamma]": float(np.sum(w * (1 - b) ** (-gamma))),
+                     "rf_log": s["rf_log"], "premium": s["mean_excess"],
+                     "premium_no_disaster_sample": s["mean_excess"]
+                     - lam * p * float(np.sum(w * np.log(1 - b)))})
+    return pd.DataFrame(rows)
+
+
+def e6_peso(P: iid.Params, T: int = 78, n_paths: int = 20_000, seed: int = 9) -> dict:
+    """What a 78-year sample looks like in a disaster model.
+
+    Our 1948-2025 sample contains no consumption disaster. In a model with p per year,
+    a disaster-free 78-year sample has probability (1-p)^78, and its average premium is
+    HIGHER than the population premium because the crashes that justify the premium
+    never show up (the 'peso problem'). The data should be compared with the model's
+    disaster-free samples.
+    """
+    sim = iid.simulate(P, T, n_paths, seed)
+    none = ~sim["disaster"].any(axis=1)
+    ex = sim["excess_log"]
+    s = iid.solve(P)
+    b, w = P._sizes()
+    return {
+        "p": P.p, "prob_no_disaster_sample": (1 - P.p) ** T,
+        "share_no_disaster_simulated": float(none.mean()),
+        "premium_population": s["mean_excess"],
+        "premium_all_samples": float(ex.mean(axis=1).mean()),
+        "premium_no_disaster_samples": float(ex[none].mean(axis=1).mean()) if none.any() else np.nan,
+        "premium_no_disaster_closed_form": s["mean_excess"] - P.lam * P.p * float(np.sum(w * np.log(1 - b))),
+        "sd_r_population": s["sd_r"],
+        "sd_r_no_disaster_samples": float(ex[none].std(axis=1, ddof=1).mean()) if none.any() else np.nan,
+    }
+
+
+
+# Robustness (task #8): timing convention and leverage
+def r_timing_convention() -> pd.DataFrame:
+    """Risk aversion implied by the data under different timing conventions.
+
+    gamma = (E[r - rf] + Var/2) / cov(r - rf, consumption growth). Same-year pairing
+    gives a negative covariance (no finite gamma); next-year pairing is our choice;
+    pairing with growth over the same AND next year ('two-year') is the
+    'ultimate consumption risk' idea of Parker and Julliard (2005).
+    """
+    d = build_annual_table()
+    ex, g = d["excess_log"].to_numpy(), d["g"].to_numpy()
+    num = ex.mean() + 0.5 * ex.var(ddof=1)
+    rows = []
+    for label, x, y in [("same year", ex, g), ("next year", ex[:-1], g[1:]),
+                        ("same + next year", ex[:-1], g[:-1] + g[1:])]:
+        cov = np.cov(x, y, ddof=1)[0, 1]
+        rows.append({"convention": label, "cov": cov, "corr": np.corrcoef(x, y)[0, 1],
+                     "gamma_needed": num / cov if cov > 0 else np.nan})
+    return pd.DataFrame(rows)
+
+
+def r_leverage(fits: dict, lams=(1.0, 2.0, 3.0, 4.0)) -> pd.DataFrame:
+    """Fitted models re-solved with different leverage (other parameters held at the fit).
+    The consumption claim (lambda = 1) is not traded equity: leverage scales the
+    stock's exposure to consumption risk and with it the premium and volatility."""
+    rows = []
+    models = {"M0 (γ=10)": replace(fits["M0"]["params"], gamma=10.0, beta=0.98),
+              "M2 (fitted)": fits["M2"]["params"], "M5 (fitted)": fits["M5"]["params"]}
+    for name, P in models.items():
+        for lam in lams:
+            Q = replace(P, lam=lam, **({"phi_d": 4.5 if lam > 1 else 0.0} if isinstance(P, lrr.LRRParams) else {}))
+            if isinstance(Q, iid.Params):
+                s = iid.solve(Q)
+                prem = s["mean_excess_calm"] if Q.p > 0 else s["mean_excess"]
+                rows.append({"model": name, "lam": lam, "premium": prem, "sd_r": s["sd_r"] if Q.p == 0 else lam * Q.sigma,
+                             "rf_log": s["rf_log"], "pd_ratio": s["pd_ratio"]})
+            else:
+                sol = lrr.solve(Q)
+                m = sol.moments(T=200, n_paths=200) if sol.valid else {}
+                rows.append({"model": name, "lam": lam, "premium": m.get("mean_excess", np.nan),
+                             "sd_r": m.get("sd_r", np.nan), "rf_log": m.get("rf_log", np.nan),
+                             "pd_ratio": m.get("pd_ratio", np.nan)})
     return pd.DataFrame(rows)

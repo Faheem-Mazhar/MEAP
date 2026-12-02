@@ -15,7 +15,7 @@ Growth process (annual, log):
     g = ln(C_{t+1}/C_t) = mu + sigma * eps + d * ln(1 - b),
     eps ~ N(0, 1), d = 1 with probability p (else 0), b = disaster size.
 
-Key results (derivations in docs/derivations.md):
+Key results (derivations in the group's Claude Doc, Derivations tab):
     theta  = (1 - gamma) / (1 - 1/psi)
     E[G^x] = exp(x mu + x^2 sigma^2 / 2) * (1 - p + p E[(1-b)^x])
     Wealth claim: A = R_w / G = 1 / (beta * E[G^(1-gamma)]^(1/theta))
@@ -47,7 +47,9 @@ class Params:
     gamma: float = 10.0                # relative risk aversion
     psi: float | None = None           # EIS (Epstein-Zin); None -> CRRA
     mu: float = 0.0190                 # mean log growth in normal times (data 1948-2025)
-    sigma: float = 0.0147              # volatility of log growth in normal times (data)
+    sigma: float = 0.0180              # volatility of TRUE log growth in normal times: the data's
+                                       # 1.47% is year-average consumption, which shrinks
+                                       # volatility by sqrt(2/3) (see measurement.py)
     p: float = 0.0                     # annual disaster probability
     b: float | Sequence[float] = 0.0   # disaster size(s): fraction of consumption lost
     b_weights: Sequence[float] | None = None  # probabilities of each size (sum to 1)
@@ -148,6 +150,9 @@ def _solve(P: Params) -> dict:
         # stock (levered dividend claim)
         "mean_r": mean_log_r, "sd_r": P.lam * sd_g,
         "mean_excess": mean_log_r - np.log(rf_gross),            # E[ln R] - ln Rf (data: 7.10%)
+        # average premium in samples WITHOUT a disaster (our 1948-2025 sample has none)
+        "mean_excess_calm": mean_log_r - np.log(rf_gross) - P.lam * (mean_g - P.mu),
+        "prob_calm_78y": (1 - P.p) ** 78,
         "sd_excess": P.lam * sd_g,
         "premium_log": np.log(ER) - np.log(rf_gross),            # ln E[R] - ln Rf
         "premium_arith": ER - rf_gross,                          # E[R] - Rf (data: 8.85%)
@@ -203,3 +208,28 @@ if __name__ == "__main__":
     out = pd.DataFrame([solve(P) for P in SPECS.values()], index=SPECS.keys())[cols]
     with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 120):
         print(out)
+
+
+def simulate(P: Params, T: int = 78, n_paths: int = 1000, seed: int = 0, calm: bool = False) -> dict:
+    """Simulate annual paths of an i.i.d. model (arrays of shape (n_paths, T)).
+
+    Returns true consumption growth g and its disaster component, log stock and
+    excess returns, and whether each year had a disaster. Used to measure
+    consumption like the data (measurement.py) and for finite-sample statistics.
+    """
+    s = solve(P)
+    rng = np.random.default_rng(seed)
+    eps = rng.standard_normal((n_paths, T))
+    hit = rng.random((n_paths, T)) < P.p
+    if calm:                       # condition on a disaster-free sample (prices unchanged)
+        hit[:] = False
+    b, w = P._sizes()
+    sizes = rng.choice(b, size=(n_paths, T), p=w)
+    jump = np.where(hit, np.log(1 - sizes), 0.0)
+    g = P.mu + P.sigma * eps + jump
+    mu_d = P.mu if P.mu_d is None else P.mu_d
+    ln_c = s["mean_r"] - mu_d - P.lam * (s["mean_g"] - P.mu)
+    r = ln_c + mu_d + P.lam * (g - P.mu)
+    return {"g": g, "jump": jump, "disaster": hit, "r_log": r,
+            "excess_log": r - s["rf_log"], "rf_log": np.full_like(g, s["rf_log"]),
+            "pd": np.full_like(g, s["pd_ratio"]), "smooth_var": P.sigma ** 2}

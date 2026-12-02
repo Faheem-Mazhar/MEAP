@@ -8,6 +8,7 @@ The interactive version of every chart is in the Streamlit app: streamlit run ap
 
 from __future__ import annotations
 
+import sys
 import warnings
 
 import matplotlib
@@ -17,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 import experiments as E
-from data import OUT, build_annual, target_moments
+from data import OUT, build_annual_table, target_moments
 
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 plt.rcParams.update({"figure.dpi": 150, "axes.spines.top": False, "axes.spines.right": False,
@@ -44,7 +45,7 @@ def main():
     data = E.DATA
 
     # ---- data -------------------------------------------------------------
-    table = build_annual()
+    table = build_annual_table()
     table.to_csv(OUT / "annual_table.csv", index=False)
     pd.concat([target_moments(table, "next"), target_moments(table, "same")], axis=1) \
         .to_csv(OUT / "target_moments.csv")
@@ -58,15 +59,15 @@ def main():
     fig, ax = plt.subplots(figsize=(6.5, 4.5))
     ax.plot(t["rf_log"], t["premium_stock"], color=CRRA_C, label="Stock market (observed covariance)")
     ax.plot(t["rf_log"], t["premium_claim"], color=ALT_C, ls="--", label="Claim to consumption (eq. 8)")
-    for g in [1, 5, 10, 25, 50, 107]:
+    for g in [1, 10, 25, 59, 107, 118]:
         r = t.iloc[(t["gamma"] - g).abs().argmin()]
         ax.annotate(f"γ={g}", (r["rf_log"], r["premium_stock"]), fontsize=8,
                     xytext=(4, -10), textcoords="offset points")
         ax.plot(r["rf_log"], r["premium_stock"], "o", color=CRRA_C, ms=3)
     ax.plot(data["mean_rf"], E.data_premium_lnER(), "*", color=DATA_C, ms=14, label="U.S. data 1948–2025")
     ax.set_xlabel("Risk-free rate (log)"); ax.set_ylabel("Equity premium, ln E[R] − ln Rf")
-    ax.set_title("E1  Raising risk aversion moves both targets at once (CRRA)")
-    ax.set_xlim(-0.02, 0.9); pct(ax)
+    ax.set_title("E1  Raising γ: Rf rises to a peak, then falls back only at extreme γ")
+    ax.set_xlim(-0.05, 0.65); pct(ax)
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, frameon=False, fontsize=8)
     save(fig, "e1_tradeoff")
 
@@ -76,7 +77,7 @@ def main():
     ax.plot(b["gamma"], b["beta_needed"], color=CRRA_C, label="β needed for a 0.82% risk-free rate")
     ax.axhline(1, color=DATA_C, ls=":", label="β = 1 (no impatience)")
     ax.set_xlabel("Risk aversion γ"); ax.set_ylabel("Discount factor β")
-    ax.set_title("E2  Matching the risk-free rate needs β > 1 at every γ")
+    ax.set_title("E2  Patience needed to match the risk-free rate: β > 1 until γ ≈ 118")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=2, frameon=False, fontsize=8)
     save(fig, "e2_beta_needed")
 
@@ -96,13 +97,17 @@ def main():
     # ---- E4: covariance --------------------------------------------------
     c = E.e4_covariance()
     c.to_csv(OUT / "e4_covariance.csv", index=False)
-    fig, ax = plt.subplots(1, 2, figsize=(8, 3.6))
-    ax[0].plot(c["cov_g"], c["price"], color=CRRA_C); ax[0].set_title("Price of a $1-scale payoff")
-    ax[1].plot(c["cov_g"], c["premium_log"], color=CRRA_C); ax[1].set_title("Risk premium (log)")
+    fig, ax = plt.subplots(1, 2, figsize=(8.5, 3.8))
+    ax[0].plot(c["cov_g"], c["price"], color=CRRA_C)
+    ax[0].axhline(1 / np.exp(E.iid.solve(E.replace(E.BASE, gamma=10.0))["rf_log"]), color=ALT_C, ls=":",
+                  label="risk-free bond (same $1 expected payoff)")
+    ax[0].set_title("Price of a payoff with expected value $1"); ax[0].legend(frameon=False, fontsize=8)
+    ax[1].plot(c["cov_g"], c["premium_log"], color=CRRA_C); ax[1].set_title("Risk premium, ln E[R] − ln Rf")
     pct(ax[1], "y")
-    for a in ax:
-        a.set_xlabel("Covariance of log payoff with consumption growth")
-    fig.suptitle("E4  More covariance with consumption → lower price, higher expected return (γ = 10)")
+    for a_ in ax:
+        a_.set_xlabel("Covariance of the payoff with consumption growth")
+        a_.axvline(0, color=ALT_C, lw=0.8)
+    fig.suptitle("E4  Same expected payoff, more covariance with consumption → lower price, higher return (γ = 10)")
     save(fig, "e4_covariance")
 
     # ---- E5: Epstein-Zin -------------------------------------------------
@@ -149,9 +154,9 @@ def main():
     fig, ax = plt.subplots(1, 2, figsize=(9, 3.8))
     for pref, col in [("CRRA", CRRA_C), ("Epstein-Zin", EZ_C)]:
         s = p[p["preferences"] == pref]
-        ax[0].plot(s["rho"], s["premium_arith"], "o-", color=col, label=pref)
+        ax[0].plot(s["rho"], s["premium"], "o-", color=col, label=pref)
         ax[1].plot(s["rho"], s["sd_pd"], "o-", color=col, label=pref)
-    ax[0].set_title("Equity premium"); pct(ax[0], "y")
+    ax[0].set_title("Equity premium (mean log excess return)"); pct(ax[0], "y")
     ax[1].set_title("Volatility of P/D ratio")
     ax[1].axhline(data["sd_pd"], color=DATA_C, ls=":", label="data")
     for a in ax:
@@ -184,15 +189,79 @@ def main():
     save(fig, "e8_dividend_yield")
     print("E8: predictability")
 
-    # ---- Section 5 table -------------------------------------------------
-    sec5 = E.section5_table()
-    sec5.to_csv(OUT / "section5_table.csv")
-    E.reference_settings().to_csv(OUT / "reference_settings.csv", index=False)
-    with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 200):
-        print(sec5)
-    print(f"\nPuzzle: gamma needed {summary['gamma_needed_stock']:.0f}, "
-          f"Rf at that gamma {summary['rf_at_gamma_needed']:.1%}, "
-          f"beta needed {summary['beta_needed_at_gamma_needed']:.2f}, "
+    # ---- Mechanism reference table (hand-picked parameters, NOT a fit) -----
+    E.section5_table().to_csv(OUT / "mechanism_reference_table.csv")
+    E.reference_settings().to_csv(OUT / "mechanism_reference_settings.csv", index=False)
+
+    # ---- Fit comparison: gamma <= 10, beta <= 1 (task #4) ------------------
+    import calibrate as C
+    fits = C.load_or_fit(refit="--refit" in sys.argv)
+    ft = C.fit_table(fits)
+    ft.to_csv(OUT / "fit_table.csv", index=False)
+    pc = C.timing_percentiles(fits)
+    pc.to_csv(OUT / "fit_percentiles.csv", index=False)
+    with pd.option_context("display.float_format", "{:.4f}".format, "display.width", 220):
+        print(ft.to_string(index=False))
+        print(pc.to_string(index=False))
+
+    names = list(fits)
+    fig, ax = plt.subplots(figsize=(8, 4.2))
+    x = np.arange(len(names) + 1)
+    rf = [data["mean_rf"]] + [ft.loc[ft["moment"] == "Mean risk-free rate", n].item() for n in names]
+    pr = [data["mean_excess"]] + [ft.loc[ft["moment"].str.startswith("Mean equity premium"), n].item() for n in names]
+    ax.bar(x - 0.2, rf, 0.4, color=EZ_C, label="Risk-free rate")
+    ax.bar(x + 0.2, pr, 0.4, color=CRRA_C, label="Equity premium (disaster models: disaster-free samples)")
+    ax.set_xticks(x, ["U.S. data"] + [f"{n}\nγ={fits[n]['params'].gamma:.1f}, β={fits[n]['params'].beta:.3f}" for n in names],
+                  fontsize=8)
+    pct(ax, "y")
+    ax.set_title("Best fit with plausible parameters (γ ≤ 10, β ≤ 1): targeted moments")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2, frameon=False, fontsize=8)
+    save(fig, "fit_targets")
+
+    # timing test chart: data vs model 5-95% ranges
+    fig, ax = plt.subplots(1, 2, figsize=(9, 3.8), sharey=True)
+    for j, (key, title) in enumerate([("corr_same", "Corr(return, same-year consumption)"),
+                                       ("corr_next", "Corr(return, next-year consumption)")]):
+        for i, n in enumerate(names):
+            tm = fits[n]["timing"]
+            ax[j].plot([tm[key + "_p05"], tm[key + "_p95"]], [i, i], color=ALT_C, lw=6, alpha=0.5)
+            ax[j].plot(tm[key], i, "o", color=CRRA_C if fits[n]["params"].psi is None else EZ_C)
+        ax[j].axvline(C.data_timing()[key], color=DATA_C, ls="--", label="U.S. data")
+        ax[j].set_title(title, fontsize=9)
+        ax[j].set_yticks(range(len(names)), names)
+    ax[0].legend(frameon=False, fontsize=8)
+    fig.suptitle("Consumption measured like the data: model 5–95% range of 78-year samples vs data")
+    save(fig, "fit_timing_tests")
+    print("Fit comparison and timing tests")
+
+    # ---- Disasters: sample and size distribution (task #5) -----------------
+    sd = E.e6_size_dispersion(gamma=fits["M2"]["params"].gamma)
+    sd.to_csv(OUT / "e6_size_dispersion.csv", index=False)
+    peso = pd.DataFrame([E.e6_peso(fits[n]["params"]) for n in ["M2", "M3"]], index=["M2", "M3"])
+    peso.to_csv(OUT / "e6_peso.csv")
+    fig, ax = plt.subplots(figsize=(6.5, 4))
+    ax.plot(sd["size_sd"], sd["premium"], "o-", color=CRRA_C, label="Premium, population")
+    ax.plot(sd["size_sd"], sd["premium_no_disaster_sample"], "o--", color=CRRA_C, alpha=0.6,
+            label="Premium, disaster-free samples")
+    ax.plot(sd["size_sd"], sd["rf_log"], "o-", color=EZ_C, label="Risk-free rate")
+    ax.axhline(data["mean_excess"], color=DATA_C, ls=":", lw=1)
+    ax.set_xlabel("Spread (s.d.) of disaster sizes, mean size fixed at 22%")
+    ax.set_ylim(-0.06, 0.14); ax.set_xlim(-0.005, 0.105); pct(ax, "y")
+    ax.set_title(f"E6b  Same average disaster, wider spread → higher premium (γ = {fits['M2']['params'].gamma:.1f})")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3, frameon=False, fontsize=8)
+    save(fig, "e6_size_dispersion")
+    print("Disaster samples and size distribution")
+
+    # ---- Robustness and numerical accuracy (tasks #7, #8) ------------------
+    E.r_timing_convention().to_csv(OUT / "robust_timing.csv", index=False)
+    E.r_leverage(fits).to_csv(OUT / "robust_leverage.csv", index=False)
+    E.accuracy_table().to_csv(OUT / "accuracy_lrr.csv", index=False)
+    E.closed_form_check().to_csv(OUT / "accuracy_closed_form.csv", index=False)
+    print("Robustness and accuracy tables")
+    print(f"\nPuzzle: gamma needed {summary['gamma_needed_stock']:.0f}; Rf peaks at "
+          f"{summary['rf_peak_true']:.0%} (gamma {summary['gamma_rf_peak_true']:.0f}) and only returns "
+          f"to the data at gamma {summary['gamma_rf_back_to_data_true']:.0f} "
+          f"({summary['gamma_rf_back_to_data_measured']:.0f} with measured sigma); "
           f"HJ minimum gamma {summary['gamma_min_hj']:.0f}")
     print(f"Today (Dec {tdy['year']}): P/D {tdy['pd_ratio']:.1f} -> expected premium "
           f"{tdy['forecast_annual']:.1%}/yr over 5 years (history {tdy['hist_mean_annual']:.1%})")

@@ -1,26 +1,20 @@
-"""Data processing module (first step of the pipeline).
+"""Data processing module.
 
 Turns the four raw public data files in data/raw/ into:
   1. an annual table (one row per year, 1948-2025 by default), and
   2. the target moments the models are graded against (Section 5 of the proposal).
 
-Sources (see README for download instructions):
-  consumption_fredgraph.csv  BEA via FRED: real PCE per capita, nondurable goods
-                             (A796RX0Q048SBEA) and services (A797RX0Q048SBEA),
-                             chained 2017 dollars, annual averages.
-  pce_price_index.csv        BEA via FRED: PCE chain-type price index (DPCERG3A086NBEA).
-  ff_research_factors.csv    Kenneth French Data Library: Fama/French 3 Factors,
-                             "Annual Factors" table (Mkt-RF, RF in percent).
-  shiller_ie_data.xls        Robert Shiller: monthly S&P Composite price P and
-                             12-month dividends D (sheet "Data").
+USes the following files:
+  consumption_fredgraph.csv  
+  pce_price_index.csv       
+  ff_research_factors.csv   
+  shiller_ie_data.xls
 
 Conventions:
   - All rates are decimals (0.019 = 1.9%).
   - "log" columns are continuously compounded: ln(1 + simple rate).
   - Real return = (1 + nominal) / (1 + inflation) - 1.
   - P/D uses the December price over the 12-month dividend of that year.
-
-Run `python data.py` to print the table summary and target moments.
 """
 
 from __future__ import annotations
@@ -38,10 +32,7 @@ START_YEAR = 1948   # first growth rate available from the per-capita series (19
 END_YEAR = 2025     # last complete year
 
 
-# ---------------------------------------------------------------------------
 # Loaders: one function per raw file
-# ---------------------------------------------------------------------------
-
 def load_consumption(path: Path = RAW / "consumption_fredgraph.csv") -> pd.DataFrame:
     """Real per-capita consumption of nondurables + services, and its growth."""
     df = pd.read_csv(path, parse_dates=["observation_date"]).dropna()
@@ -97,11 +88,8 @@ def load_shiller(path: Path = RAW / "shiller_ie_data.xls") -> pd.DataFrame:
     return dec[["year", "price", "dividend", "pd_ratio", "gs10"]]
 
 
-# ---------------------------------------------------------------------------
 # Annual table
-# ---------------------------------------------------------------------------
-
-def build_annual(start: int = START_YEAR, end: int = END_YEAR) -> pd.DataFrame:
+def build_annual_table(start: int = START_YEAR, end: int = END_YEAR) -> pd.DataFrame:
     """Merge the four sources into one real, annual table."""
     df = (
         load_consumption()
@@ -122,10 +110,7 @@ def build_annual(start: int = START_YEAR, end: int = END_YEAR) -> pd.DataFrame:
     return df[(df["year"] >= start) & (df["year"] <= end)].reset_index(drop=True)
 
 
-# ---------------------------------------------------------------------------
 # Target moments
-# ---------------------------------------------------------------------------
-
 def target_moments(df: pd.DataFrame | None = None, timing: str = "next") -> pd.Series:
     """Statistics the models must reproduce (log, real, annual).
 
@@ -133,7 +118,7 @@ def target_moments(df: pd.DataFrame | None = None, timing: str = "next") -> pd.S
             "same" pairs it with the same year's growth.
     """
     if df is None:
-        df = build_annual()
+        df = build_annual_table()
     gcol = "g_next" if timing == "next" else "g"
     pair = df[["excess_log", gcol]].dropna()
     cov = np.cov(pair["excess_log"], pair[gcol], ddof=1)[0, 1]
@@ -169,7 +154,7 @@ def gamma_needed_from_data(m: pd.Series) -> float:
 
 if __name__ == "__main__":
     OUT.mkdir(exist_ok=True)
-    table = build_annual()
+    table = build_annual_table()
     table.to_csv(OUT / "annual_table.csv", index=False)
     moments = pd.concat([target_moments(table, "next"), target_moments(table, "same")], axis=1)
     moments.to_csv(OUT / "target_moments.csv")

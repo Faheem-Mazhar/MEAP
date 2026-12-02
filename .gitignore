@@ -16,3 +16,4 @@ outputs/*
 .vscode/
 .idea/
 .check/
+!outputs/fits.pkl
