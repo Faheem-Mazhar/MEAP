@@ -305,11 +305,11 @@ with T_TRADE:
             gmax = float(fr["gamma"].max())
             X = (lambda g: stretch_gamma(g, hi=gmax)) if stretch else (lambda g: np.asarray(g, float))
             hov = "γ=%{customdata}<br>%{y:.2%}<extra></extra>"
-            fig.add_scatter(x=X(fr["gamma"]), y=fr["rf_log"], name="Model risk-free rate",
-                            line=dict(color=COLORS["ez"], width=3), customdata=fr["gamma"],
-                            hovertemplate=hov)
             fig.add_scatter(x=X(fr["gamma"]), y=fr["premium_stock"], name="Model equity premium",
                             line=dict(color=COLORS["crra"], width=3), customdata=fr["gamma"],
+                            hovertemplate=hov)
+            fig.add_scatter(x=X(fr["gamma"]), y=fr["rf_log"], name="Model risk-free rate",
+                            line=dict(color=COLORS["ez"], width=3), customdata=fr["gamma"],
                             hovertemplate=hov)
             fig.add_hline(y=DATA["mean_rf"], line=dict(color=COLORS["ez"], dash="dot"),
                           annotation_text="data Rf", annotation_position="bottom right")
@@ -327,8 +327,8 @@ with T_TRADE:
             style(fig, "Risk aversion γ", "Annual rate", ypct=True)
         st.plotly_chart(fig, width="stretch")
         m = st.columns(4)
-        m[0].metric("Model risk-free rate", pct(s["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
-        m[1].metric("Model premium (stock)", pct(prem_stock_now), f"data {pct(DATA_PREM_LNER)}", **REF)
+        m[1].metric("Model risk-free rate", pct(s["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
+        m[0].metric("Model premium (stock)", pct(prem_stock_now), f"data {pct(DATA_PREM_LNER)}", **REF)
         m[2].metric("β needed for data Rf", f"{beta_need:.3f}", "plausible only if < 1", **REF)
         m[3].metric("SDF volatility σ(M)/E(M)", f"{s['sdf_vol']:.2f}",
                     f"must exceed Sharpe {DATA['sharpe_simple']:.2f}", **REF)
@@ -394,14 +394,20 @@ if lmode.startswith("Fitted"):
                                         for n in names_f]
         labels = ["U.S. data"] + [f"{n} γ={fit_res[n]['params'].gamma:.1f}" for n in names_f]
         fig = go.Figure()
-        fig.add_bar(x=labels, y=rf_v, name="Risk-free rate", marker_color=COLORS["ez"],
-                    text=[pct(v, 1) for v in rf_v], textposition="outside")
         fig.add_bar(x=labels, y=pr_v, name="Equity premium", marker_color=COLORS["crra"],
                     text=[pct(v, 1) for v in pr_v], textposition="outside")
+        fig.add_bar(x=labels, y=rf_v, name="Risk-free rate", marker_color=COLORS["ez"],
+                    text=[pct(v, 1) for v in rf_v], textposition="outside")
         fig.update_layout(barmode="group")
         style(fig, "", "Annual rate (log)", height=420, ypct=True)
         st.plotly_chart(fig, width="stretch")
     show = ft.copy()
+    _i_rf = show.index[show["moment"] == "Mean risk-free rate"]
+    _i_pr = show.index[show["moment"].str.startswith("Mean equity premium")]
+    if len(_i_rf) and len(_i_pr):
+        _o = list(show.index); a, b = _o.index(_i_rf[0]), _o.index(_i_pr[0])
+        _o[a], _o[b] = _o[b], _o[a]
+        show = show.loc[_o]
     for col in ["U.S. data"] + names_f:
         show[col] = [("–" if not np.isfinite(v) else
                       (f"{v:.3f}" if ("ratio" in m.lower() and "Sharpe" not in m) or "γ" in m or "β" in m
@@ -456,16 +462,17 @@ else:
         rf_vals = [DATA["mean_rf"]] + [results[k].get("rf_log", np.nan) for k in LADDER]
         pr_vals = [DATA["mean_excess"]] + [results[k].get("mean_excess", np.nan) for k in LADDER]
         fig = go.Figure()
-        fig.add_bar(x=names, y=rf_vals, name="Risk-free rate (log)", marker_color=COLORS["ez"],
-                    text=[pct(v, 1) for v in rf_vals], textposition="outside")
         fig.add_bar(x=names, y=pr_vals, name="Equity premium (mean log excess return)",
                     marker_color=COLORS["crra"], text=[pct(v, 1) for v in pr_vals], textposition="outside")
+        fig.add_bar(x=names, y=rf_vals, name="Risk-free rate (log)", marker_color=COLORS["ez"],
+                    text=[pct(v, 1) for v in rf_vals], textposition="outside")
         fig.update_layout(barmode="group")
         style(fig, "", "Annual rate", height=460, ypct=True)
         st.plotly_chart(fig, width="stretch")
 
     rows = {}
-    for key, label in E.ROWS:
+    _rows = sorted(E.ROWS, key=lambda kl: {"mean_excess": 4, "sd_excess": 5, "rf_log": 6, "sd_rf": 7}.get(kl[0], [k for k, _ in E.ROWS].index(kl[0])))
+    for key, label in _rows:
         dv = {"rf_log": DATA["mean_rf"], "pd_ratio": DATA["mean_pd"]}.get(key, DATA.get(key, np.nan))
         rows[label] = [dv] + [results[k].get(key, np.nan) for k in LADDER]
     tbl = pd.DataFrame(rows, index=names).T
@@ -520,10 +527,10 @@ with T_EZ:
             df = E.e5_ez_psi(psis=np.linspace(0.05, 3.0, 60), gamma=g3, P=iid.Params(beta=b3, lam=3.0))
             now = iid.solve(iid.Params(beta=b3, gamma=g3, psi=psi3, lam=3.0))
             fig = go.Figure()
-            fig.add_scatter(x=df["psi"], y=df["rf_log"], name="Model risk-free rate",
-                            line=dict(color=COLORS["ez"], width=3))
             fig.add_scatter(x=df["psi"], y=df["premium"], name="Model equity premium",
                             line=dict(color=COLORS["crra"], width=3))
+            fig.add_scatter(x=df["psi"], y=df["rf_log"], name="Model risk-free rate",
+                            line=dict(color=COLORS["ez"], width=3))
             fig.add_hline(y=DATA["mean_rf"], line=dict(color=COLORS["ez"], dash="dot"),
                           annotation_text="data Rf", annotation_position="bottom right")
             fig.add_hline(y=DATA["mean_excess"], line=dict(color=COLORS["crra"], dash="dot"),
@@ -536,8 +543,8 @@ with T_EZ:
             fig.update_yaxes(range=[-0.03, max(0.25, DATA["mean_excess"] + 0.02)])
             st.plotly_chart(fig, width="stretch")
             m = st.columns(3)
-            m[0].metric("Risk-free rate", pct(now["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
-            m[1].metric("Equity premium", pct(now["mean_excess"]), f"data {pct(DATA['mean_excess'])}", **REF)
+            m[1].metric("Risk-free rate", pct(now["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
+            m[0].metric("Equity premium", pct(now["mean_excess"]), f"data {pct(DATA['mean_excess'])}", **REF)
             pd_txt = ("∞" if not now["valid"] else "> 1,000" if now["pd_ratio"] > 1000 else f"{now['pd_ratio']:.1f}")
             m[2].metric("Price–dividend", pd_txt, f"data {DATA['mean_pd']:.1f}", **REF)
         else:
@@ -571,8 +578,8 @@ with T_EZ:
             fig.update_yaxes(tickformat=".1%")
             st.plotly_chart(fig, width="stretch")
             m = st.columns(5)
-            m[0].metric("Risk-free rate", pct(now["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
-            m[1].metric("Equity premium" + (" (calm samples)" if calm3 else ""), pct(prem_show),
+            m[1].metric("Risk-free rate", pct(now["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
+            m[0].metric("Equity premium" + (" (calm samples)" if calm3 else ""), pct(prem_show),
                         f"data {pct(DATA['mean_excess'])}", **REF)
             m[2].metric("Return volatility" + (" (calm)" if calm3 else ""), pct(sdr_show, 1),
                         f"data {pct(DATA['sd_r'], 1)}", **REF)
@@ -640,11 +647,11 @@ with T_LRR:
         cur, oth = (cur_ez, cur_cr) if ez4 else (cur_cr, cur_ez)
         nm, onm = ("M5", "M4") if ez4 else ("M4", "M5")
         m = st.columns(4)
-        m[0].metric(f"{nm} premium", pct(cur.get("mean_excess")),
+        m[0].metric(f"Equity premium", pct(cur.get("mean_excess")),
                     f"data {pct(DATA['mean_excess'])} · {onm} {pct(oth.get('mean_excess'))}", **REF)
-        m[1].metric(f"{nm} risk-free rate", pct(cur.get("rf_log")), f"data {pct(DATA['mean_rf'])}", **REF)
-        m[2].metric(f"{nm} P/D volatility", f"{cur.get('sd_pd', np.nan):.1f}", f"data {DATA['sd_pd']:.1f}", **REF)
-        m[3].metric(f"{nm} return volatility", pct(cur.get("sd_r"), 1), f"data {pct(DATA['sd_r'], 1)}", **REF)
+        m[1].metric(f"Risk-free rate", pct(cur.get("rf_log")), f"data {pct(DATA['mean_rf'])}", **REF)
+        m[2].metric(f"P/D volatility", f"{cur.get('sd_pd', np.nan):.1f}", f"data {DATA['sd_pd']:.1f}", **REF)
+        m[3].metric(f"return volatility", pct(cur.get("sd_r"), 1), f"data {pct(DATA['sd_r'], 1)}", **REF)
 
 
 
