@@ -64,6 +64,8 @@ def control(label: str, key: str, lo: float, hi: float, default: float, step: fl
         st.session_state[key] = float(default)
     v = float(st.session_state[key])
     opts = _grid([(lo, cap, step), (cap, hi, tail_step or step)]) if cap is not None else None
+    if opts and lo <= v <= hi and all(abs(o - v) > 1e-9 for o in opts):
+        opts = sorted(opts + [round(v, 6)])      # show an exact loaded value (e.g. fitted γ = 1.05) on the track
     if opts:
         st.session_state[sk] = min(opts, key=lambda o: abs(o - v))
     else:
@@ -79,7 +81,7 @@ def control(label: str, key: str, lo: float, hi: float, default: float, step: fl
                          on_change=sync, args=(sk,), help=help)
     else:
         c1.slider(label, min_value=float(lo), max_value=float(hi), step=float(step), key=sk,
-                  on_change=sync, args=(sk,), help=help)
+                  on_change=sync, args=(sk,), help=help, format=fmt)
     c2.number_input(label, min_value=float(lo), max_value=float(hi), step=float(step), key=nk,
                     on_change=sync, args=(nk,), format=fmt, label_visibility="collapsed")
     if opts:
@@ -199,8 +201,6 @@ def fit_button(model: str, mapping: dict, key: str, extra: dict | None = None):
     st.button(f"Load {model} fitted values", key=f"fit_{key}", on_click=apply,
               help="Best plausible fit from calibrate.py: γ ≤ 10 and β ≤ 1 chosen to match the mean "
                    "risk-free rate and premium. Disaster models are fitted on disaster-free samples.")
-    parts = [f"γ = {P.gamma:.2f}", f"β = {P.beta:.3f}"] + ([f"ψ = {P.psi:g}"] if P.psi else [])
-    st.caption(f"{model} fit: " + ", ".join(parts))
 
 
 @st.cache_data(show_spinner=False)
@@ -221,29 +221,24 @@ def model_regs(k: int) -> pd.DataFrame:
 
 # Header
 st.title("Macroeconomics and Equilibrium Asset Pricing")
-st.caption("QFIN 602 · Group 2 · Can consumption risk explain a 7% equity premium and a 0.8% "
-           "risk-free rate? U.S. data 1948–2025, real, annual.")
 h = st.columns(5)
-h[0].metric("Consumption growth", pct(DATA["mean_g"]), f"volatility {pct(DATA['sd_g'])}",
-            **REF)
-h[1].metric("Equity premium (log)", pct(DATA["mean_excess"]), f"volatility {pct(DATA['sd_excess'], 1)}",
-            **REF)
-h[2].metric("Risk-free rate (log)", pct(DATA["mean_rf"]), f"volatility {pct(DATA['sd_rf'])}",
-            **REF)
-h[3].metric("Price–dividend ratio", f"{DATA['mean_pd']:.1f}", f"volatility {DATA['sd_pd']:.1f}",
-            **REF)
-h[4].metric("Market Sharpe ratio", f"{DATA['sharpe_simple']:.2f}", "simple returns", **REF)
+h[0].metric("Consumption growth", pct(DATA["mean_g"]))
+h[1].metric("Equity premium (log)", pct(DATA["mean_excess"]))
+h[2].metric("Risk-free rate (log)", pct(DATA["mean_rf"]))
+h[3].metric("Price–dividend ratio", f"{DATA['mean_pd']:.1f}")
+h[4].metric("Market Sharpe ratio", f"{DATA['sharpe_simple']:.2f}")
 
-tabs = st.tabs(["① Risk-aversion trade-off", "② Model ladder", "③ Epstein–Zin & disasters",
-                "④ Long-run risk", "⑤ Expected returns today"])
+tabs = st.tabs(["① Risk-aversion trade-off", "② Epstein–Zin & disasters", "③ Long-run risk",
+                "④ Model ladder", "⑤ Expected returns today"])
+T_TRADE, T_EZ, T_LRR, T_LADDER, T_TODAY = tabs
 
 
 
 # Tab 1: trade-off (M0)
-with tabs[0]:
+with T_TRADE:
     left, right = st.columns([1, 2.1], gap="large")
     with left:
-        st.subheader("CRRA baseline (M0)")
+        st.subheader("M0 · CRRA, normal growth")
         gamma = control("Risk aversion γ", "t1_gamma", 1.0, 150.0, 10.0, 0.25, "%.2f",
                         cap=10.0, tail_step=5.0)
         beta = control("Patience β", "t1_beta", 0.90, 2.40, 0.98, 0.0025, "%.4f",
@@ -337,20 +332,10 @@ with tabs[0]:
         m[2].metric("β needed for data Rf", f"{beta_need:.3f}", "plausible only if < 1", **REF)
         m[3].metric("SDF volatility σ(M)/E(M)", f"{s['sdf_vol']:.2f}",
                     f"must exceed Sharpe {DATA['sharpe_simple']:.2f}", **REF)
-        if view == "Covariance and prices":
-            st.info("Every payoff here has the same expected value ($1). The ones that pay more when "
-                    "consumption is high (positive covariance) pay off when an extra dollar is worth "
-                    "least, so investors pay less for them today and earn a higher expected return.")
-        else:
-            st.info("One dial, two targets. Raising γ lifts the premium, but the risk-free rate first "
-                    "climbs (people want to borrow against a richer future) to a peak near γ ≈ 59, then "
-                    "falls as precautionary saving takes over. It only returns to the data near γ ≈ 118 "
-                    "(176 if σ = 1.47%), where the premium overshoots. Below that, matching the rate "
-                    "needs β > 1. No plausible γ fixes both.")
 
 
 
-# Tab 2: model ladder (Section 5 table)
+# Tab 4: model ladder (Section 5 table)
 LADDER = {
     "M0": ("CRRA + normal growth", "iid"), "M1": ("Epstein–Zin + normal growth", "iid"),
     "M2": ("CRRA + rare disasters", "iid"), "M3": ("Epstein–Zin + rare disasters", "iid"),
@@ -383,12 +368,12 @@ def ladder_moments(name) -> dict:
     return lrr_moments(g, psi, b_, rho, lam, True)
 
 
-with tabs[1]:
+with T_LADDER:
     lmode = st.radio("Compare", ["Fitted to the data (γ ≤ 10, β ≤ 1)", "Explore settings (mechanism)"],
                      horizontal=True, key="l_mode")
 
 if lmode.startswith("Fitted"):
-  with tabs[1]:
+  with T_LADDER:
     fit_res, ft, pc = fits()
     left, right = st.columns([1, 2.1], gap="large")
     with left:
@@ -416,23 +401,23 @@ if lmode.startswith("Fitted"):
         fig.update_layout(barmode="group")
         style(fig, "", "Annual rate (log)", height=420, ypct=True)
         st.plotly_chart(fig, width="stretch")
-        show = ft.copy()
-        for col in ["U.S. data"] + names_f:
-            show[col] = [("–" if not np.isfinite(v) else
-                          (f"{v:.3f}" if ("ratio" in m.lower() and "Sharpe" not in m) or "γ" in m or "β" in m
-                           or "slope" in m.lower() or "Corr" in m or "Autocorr" in m or "Sharpe" in m
-                           else f"{v:.2%}"))
-                         for v, m in zip(show[col], show["moment"])]
-        st.dataframe(show, width="stretch", hide_index=True)
-        pcs = pc.copy()
-        for col in names_f:
-            pcs[col] = pcs[col].map(lambda v: "–" if not np.isfinite(v) else
-                                    (f"{v:.0%} ✗" if (v < 0.025 or v > 0.975) else f"{v:.0%}"))
-        pcs["data"] = pcs["data"].map(lambda v: f"{v:.3f}")
-        st.dataframe(pcs, width="stretch", hide_index=True)
+    show = ft.copy()
+    for col in ["U.S. data"] + names_f:
+        show[col] = [("–" if not np.isfinite(v) else
+                      (f"{v:.3f}" if ("ratio" in m.lower() and "Sharpe" not in m) or "γ" in m or "β" in m
+                       or "slope" in m.lower() or "Corr" in m or "Autocorr" in m or "Sharpe" in m
+                       else f"{v:.2%}"))
+                     for v, m in zip(show[col], show["moment"])]
+    st.dataframe(show, width="stretch", hide_index=True, height=(len(show) + 1) * 35 + 3)
+    pcs = pc.copy()
+    for col in names_f:
+        pcs[col] = pcs[col].map(lambda v: "–" if not np.isfinite(v) else
+                                (f"{v:.0%} ✗" if (v < 0.025 or v > 0.975) else f"{v:.0%}"))
+    pcs["data"] = pcs["data"].map(lambda v: f"{v:.3f}")
+    st.dataframe(pcs, width="stretch", hide_index=True, height=(len(pcs) + 1) * 35 + 3)
 
 else:
-  with tabs[1]:
+  with T_LADDER:
     left, right = st.columns([1, 2.1], gap="large")
     with left:
         st.subheader("Edit a model (hand-picked settings)")
@@ -479,25 +464,28 @@ else:
         style(fig, "", "Annual rate", height=460, ypct=True)
         st.plotly_chart(fig, width="stretch")
 
-        rows = {}
-        for key, label in E.ROWS:
-            dv = {"rf_log": DATA["mean_rf"], "pd_ratio": DATA["mean_pd"]}.get(key, DATA.get(key, np.nan))
-            rows[label] = [dv] + [results[k].get(key, np.nan) for k in LADDER]
-        tbl = pd.DataFrame(rows, index=names).T
-        fmt = tbl.copy().astype(object)
-        for label in tbl.index:
-            is_ratio = "price–dividend" in label.lower() or "P/D" in label or "Corr" in label
-            fmt.loc[label] = [("–" if not np.isfinite(v) else (f"{v:.2f}" if is_ratio else f"{v:.2%}"))
-                              for v in tbl.loc[label]]
-        st.dataframe(fmt, width="stretch")
+    rows = {}
+    for key, label in E.ROWS:
+        dv = {"rf_log": DATA["mean_rf"], "pd_ratio": DATA["mean_pd"]}.get(key, DATA.get(key, np.nan))
+        rows[label] = [dv] + [results[k].get(key, np.nan) for k in LADDER]
+    tbl = pd.DataFrame(rows, index=names).T
+    fmt = tbl.copy().astype(object)
+    for label in tbl.index:
+        is_ratio = "price–dividend" in label.lower() or "P/D" in label or "Corr" in label
+        fmt.loc[label] = [("–" if not np.isfinite(v) else (f"{v:.2f}" if is_ratio else f"{v:.2%}"))
+                          for v in tbl.loc[label]]
+    st.dataframe(fmt, width="stretch", height=(len(fmt) + 1) * 35 + 3)
 
 
 
-# Tab 3: Epstein-Zin and disasters
-with tabs[2]:
+# Tab 2: Epstein-Zin and disasters
+with T_EZ:
     left, right = st.columns([1, 2.1], gap="large")
     with left:
-        mode = st.radio("Explore", ["Epstein–Zin: the EIS ψ", "Rare disasters"], key="t3_mode")
+        model3 = st.radio("Model", ["M1 · Epstein–Zin, normal growth", "M2 · CRRA + rare disasters",
+                                    "M3 · Epstein–Zin + rare disasters"], key="t3_model")
+        st.subheader(model3)
+        mode = "Epstein–Zin: the EIS ψ" if model3.startswith("M1") else "Rare disasters"
         if mode.startswith("Epstein"):
             g3 = control("Risk aversion γ", "t3_gamma", 1.0, 30.0, 10.0, 0.25, "%.2f",
                          cap=10.0, tail_step=1.0)
@@ -505,9 +493,10 @@ with tabs[2]:
             b3 = control("Patience β", "t3_beta", 0.90, 1.00, 0.98, 0.001, "%.3f")
             fit_button("M1", {"gamma": "t3_gamma", "psi": "t3_psi", "beta": "t3_beta"}, key="t3")
             st.latex(r"\ln R_f=-\ln\beta+\frac{\mu}{\psi}-\frac{\sigma^2}{2}\Big[\gamma+\frac{\gamma-1}{\psi}\Big]")
-            st.latex(r"\ln E[R_w]-\ln R_f=\gamma\sigma^2\ \ \text{(unchanged by }\psi)")
+            st.latex(r"\ln E[R]-\ln R_f=\lambda\gamma\sigma^2\ \ \text{(unchanged by }\psi)")
+            st.caption("Stocks are a levered claim on consumption (λ = 3), as in the fitted models.")
         else:
-            ez3 = st.toggle("Epstein–Zin preferences", value=False, key="t3_ez")
+            ez3 = model3.startswith("M3")
             g3 = control("Risk aversion γ", "t3d_gamma", 1.0, 15.0, 4.0, 0.25, "%.2f",
                          cap=10.0, tail_step=0.25)
             psi3 = control("EIS ψ", "t3d_psi", 0.1, 3.0, 2.0, 0.05, "%.2f") if ez3 else None
@@ -528,8 +517,8 @@ with tabs[2]:
 
     with right:
         if mode.startswith("Epstein"):
-            df = E.e5_ez_psi(psis=np.linspace(0.05, 3.0, 60), gamma=g3, P=iid.Params(beta=b3))
-            now = iid.solve(iid.Params(beta=b3, gamma=g3, psi=psi3))
+            df = E.e5_ez_psi(psis=np.linspace(0.05, 3.0, 60), gamma=g3, P=iid.Params(beta=b3, lam=3.0))
+            now = iid.solve(iid.Params(beta=b3, gamma=g3, psi=psi3, lam=3.0))
             fig = go.Figure()
             fig.add_scatter(x=df["psi"], y=df["rf_log"], name="Model risk-free rate",
                             line=dict(color=COLORS["ez"], width=3))
@@ -549,10 +538,8 @@ with tabs[2]:
             m = st.columns(3)
             m[0].metric("Risk-free rate", pct(now["rf_log"]), f"data {pct(DATA['mean_rf'])}", **REF)
             m[1].metric("Equity premium", pct(now["mean_excess"]), f"data {pct(DATA['mean_excess'])}", **REF)
-            m[2].metric("Price–dividend", f"{now['pd_ratio']:.1f}", f"data {DATA['mean_pd']:.1f}", **REF)
-            st.info("Separating ψ from γ fixes the risk-free rate (higher ψ → lower rate), but with "
-                    "i.i.d. growth the premium stays at γσ². Epstein–Zin needs more consumption risk: "
-                    "disasters (below) or long-run risk (tab ④).")
+            pd_txt = ("∞" if not now["valid"] else "> 1,000" if now["pd_ratio"] > 1000 else f"{now['pd_ratio']:.1f}")
+            m[2].metric("Price–dividend", pd_txt, f"data {DATA['mean_pd']:.1f}", **REF)
         else:
             grid = disaster_grid(g3, psi3, b3, lam3)
             sizes, wts = E.beta_sizes(bb3, sd3) if sd3 > 0 else (np.array([bb3]), np.array([1.0]))
@@ -593,19 +580,17 @@ with tabs[2]:
                         f"data {DATA['mean_pd']:.1f}", **REF)
             m[4].metric("Chance of 78 calm years", f"{now['prob_calm_78y']:.0%}",
                         "our sample had no disaster", **REF)
-            st.info("Disasters are the states where marginal utility explodes, so a rare crash raises "
-                    "the premium and lowers the risk-free rate (precautionary saving). The map uses a "
-                    "single disaster size and population averages; the numbers below use your spread "
-                    "and, if toggled, samples without a disaster. In a calm sample the premium looks "
-                    "higher (the crashes that justify it never arrive) but returns are far too smooth.")
 
 
 
-# Tab 4: long-run risk
-with tabs[3]:
+# Tab 3: long-run risk
+with T_LRR:
     left, right = st.columns([1, 2.1], gap="large")
     with left:
-        st.subheader("Persistent growth (M4 / M5)")
+        model4 = st.radio("Model", ["M5 · Epstein–Zin + long-run risk", "M4 · CRRA + long-run risk"],
+                          key="t4_model")
+        ez4 = model4.startswith("M5")
+        st.subheader(model4)
         g4 = control("Risk aversion γ", "t4_gamma", 2.0, 15.0, 10.0, 0.25, "%.2f",
                      cap=10.0, tail_step=0.25)
         psi4 = control("EIS ψ (Epstein–Zin)", "t4_psi", 0.5, 3.0, 1.5, 0.05, "%.2f")
@@ -617,11 +602,14 @@ with tabs[3]:
                       help="Of year-average consumption growth. Averaging alone gives 0.25, so values "
                            "above 0.25 size the persistent component. Data: 0.47 (1948–2019); 0.13 with "
                            "the 2020–21 crash and rebound, which is below the averaging floor.")
-        fit_button("M5", {"gamma": "t4_gamma", "psi": "t4_psi", "beta": "t4_beta", "rho": "t4_rho",
-                          "lam": "t4_lam"}, key="t4",
-                   extra={"t4_ac": float(lrr.AC_TARGET)})
+        if ez4:
+            fit_button("M5", {"gamma": "t4_gamma", "psi": "t4_psi", "beta": "t4_beta", "rho": "t4_rho",
+                              "lam": "t4_lam"}, key="t4",
+                       extra={"t4_ac": float(lrr.AC_TARGET)})
+        else:
+            fit_button("M4", {"gamma": "t4_gamma", "beta": "t4_beta", "rho": "t4_rho", "lam": "t4_lam"},
+                       key="t4m4", extra={"t4_ac": float(lrr.AC_TARGET)})
         sv4 = st.toggle("Stochastic volatility (time-varying uncertainty)", value=True, key="t4_sv")
-        view4 = st.radio("View", ["Premium vs persistence", "Simulated P/D vs data"], key="t4_view")
         st.latex(r"g_{t+1}=\mu+x_t+\sigma\eta_{t+1},\quad x_{t+1}=\rho x_t+\varphi\sigma e_{t+1}")
         st.latex(r"M=\beta^{\theta}G^{-\gamma}\Big(\tfrac{1+Z_{t+1}}{Z_t}\Big)^{\theta-1}")
 
@@ -632,53 +620,36 @@ with tabs[3]:
         except ValueError as err:
             st.error(f"{err}: lower the autocorrelation or raise ρ.")
             cur_ez = cur_cr = {"valid": False}
-        if view4 == "Premium vs persistence":
-            try:
-                sw = persistence_sweep(g4, psi4, b4, lam4, sv4, ac4)
-            except ValueError:
-                sw = pd.DataFrame(columns=["rho", "pref", "mean_excess"])
-            fig = go.Figure()
-            for pref, col in [("CRRA", COLORS["crra"]), ("Epstein–Zin", COLORS["ez"])]:
-                s_ = sw[sw["pref"] == pref]
-                fig.add_scatter(x=s_["rho"], y=s_["mean_excess"], mode="lines+markers",
-                                name=f"{pref}: equity premium", line=dict(color=col, width=3))
-            for m_, col, nm in [(cur_cr, COLORS["crra"], "CRRA"), (cur_ez, COLORS["ez"], "EZ")]:
-                if m_.get("valid"):
-                    fig.add_scatter(x=[rho4], y=[m_["mean_excess"]], mode="markers", showlegend=False,
-                                    marker=dict(size=14, color=col, line=dict(color="white", width=2)))
-            fig.add_annotation(xref="paper", yref="paper", x=0.01, y=0.98, showarrow=False,
-                               align="left", text=f"U.S. data premium: {DATA['mean_excess']:.1%} (above this range)")
-            style(fig, "Persistence ρ of the long-run growth component", "Equity premium (mean log excess)", ypct=True)
-            st.plotly_chart(fig, width="stretch")
-        else:
-            path = lrr_path(g4, psi4, b4, rho4, lam4, sv4, seed=st.session_state.get("t4_seed", 7))
-            ann = annual()
-            fig = go.Figure()
-            fig.add_scatter(x=ann["year"], y=ann["pd_ratio"], name="U.S. data (Shiller, December)",
-                            line=dict(color=COLORS["data"], width=3))
-            if path:
-                fig.add_scatter(x=ann["year"], y=path["pd"][0][:len(ann)],
-                                name="Model M5: one simulated 78-year history",
-                                line=dict(color=COLORS["ez"], width=2))
-            style(fig, "Year", "Price–dividend ratio")
-            st.plotly_chart(fig, width="stretch")
-            if st.button("Draw another history", key="t4_redraw"):
-                st.session_state["t4_seed"] = int(np.random.default_rng().integers(1_000_000))
-                st.rerun()
+        try:
+            sw = persistence_sweep(g4, psi4, b4, lam4, sv4, ac4)
+        except ValueError:
+            sw = pd.DataFrame(columns=["rho", "pref", "mean_excess"])
+        fig = go.Figure()
+        for pref, col in [("CRRA", COLORS["crra"]), ("Epstein–Zin", COLORS["ez"])]:
+            s_ = sw[sw["pref"] == pref]
+            fig.add_scatter(x=s_["rho"], y=s_["mean_excess"], mode="lines+markers",
+                            name=f"{pref}: equity premium", line=dict(color=col, width=3))
+        for m_, col, nm in [(cur_cr, COLORS["crra"], "CRRA"), (cur_ez, COLORS["ez"], "EZ")]:
+            if m_.get("valid"):
+                fig.add_scatter(x=[rho4], y=[m_["mean_excess"]], mode="markers", showlegend=False,
+                                marker=dict(size=14, color=col, line=dict(color="white", width=2)))
+        fig.add_annotation(xref="paper", yref="paper", x=0.01, y=0.98, showarrow=False,
+                           align="left", text=f"U.S. data premium: {DATA['mean_excess']:.1%} (above this range)")
+        style(fig, "Persistence ρ of the long-run growth component", "Equity premium (mean log excess)", ypct=True)
+        st.plotly_chart(fig, width="stretch")
+        cur, oth = (cur_ez, cur_cr) if ez4 else (cur_cr, cur_ez)
+        nm, onm = ("M5", "M4") if ez4 else ("M4", "M5")
         m = st.columns(4)
-        m[0].metric("EZ premium", pct(cur_ez.get("mean_excess")), f"CRRA {pct(cur_cr.get('mean_excess'))}", **REF)
-        m[1].metric("EZ risk-free rate", pct(cur_ez.get("rf_log")), f"data {pct(DATA['mean_rf'])}", **REF)
-        m[2].metric("EZ P/D volatility", f"{cur_ez.get('sd_pd', np.nan):.1f}", f"data {DATA['sd_pd']:.1f}", **REF)
-        m[3].metric("EZ return volatility", pct(cur_ez.get("sd_r"), 1), f"data {pct(DATA['sd_r'], 1)}", **REF)
-        st.info("A shock to x changes expected growth for many years. Under Epstein–Zin (γ > 1/ψ) "
-                "investors price that long-run news: bad news lowers wealth and raises marginal "
-                "utility together, so the premium grows with persistence. Under CRRA only next "
-                "year's consumption enters the SDF, so persistence barely matters.")
+        m[0].metric(f"{nm} premium", pct(cur.get("mean_excess")),
+                    f"data {pct(DATA['mean_excess'])} · {onm} {pct(oth.get('mean_excess'))}", **REF)
+        m[1].metric(f"{nm} risk-free rate", pct(cur.get("rf_log")), f"data {pct(DATA['mean_rf'])}", **REF)
+        m[2].metric(f"{nm} P/D volatility", f"{cur.get('sd_pd', np.nan):.1f}", f"data {DATA['sd_pd']:.1f}", **REF)
+        m[3].metric(f"{nm} return volatility", pct(cur.get("sd_r"), 1), f"data {pct(DATA['sd_r'], 1)}", **REF)
 
 
 
 # Tab 5: expected returns today
-with tabs[4]:
+with T_TODAY:
     left, right = st.columns([1, 2.1], gap="large")
     reg = regressions()
     with left:
@@ -729,8 +700,3 @@ with tabs[4]:
                 show[col] = show[col].map(f.format)
             show.columns = ["Predictor", "Slope", "t (NW)", "R²", "Out-of-sample R²", "Forecast / yr"]
             st.dataframe(show, width="stretch", hide_index=True)
-        st.info("In the i.i.d. models the expected premium is constant, so nothing predicts it. "
-                "With time-varying uncertainty (M5) the premium rises when uncertainty is high and "
-                "prices fall, so a high dividend yield signals high expected returns. Today's high "
-                "valuations point to a below-average premium, but out-of-sample tests warn that "
-                "these forecasts are noisy.")

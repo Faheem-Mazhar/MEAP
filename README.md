@@ -73,7 +73,7 @@ Each module also runs on its own (`python data.py`, `python iid_models.py`, `pyt
 ## Write-up
 
 Results and interpretation, derivations of every equation, and the oral-defence answers are in the
-group's Claude Doc (three tabs): https://claude.ai/artifact/7oXY4hVEKQSy1k18r5PdgC
+group's Claude Doc (tabs: Results, Assumptions, Derivations, Defence Q&A, Walkthrough): https://claude.ai/artifact/7oXY4hVEKQSy1k18r5PdgC
 
 ## Headline results (from `python main.py`)
 
